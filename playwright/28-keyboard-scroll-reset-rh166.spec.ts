@@ -32,6 +32,8 @@
  *   TC-03: inner <main> scroll position is preserved by the reset.
  *   TC-04: new-order form — after the same sequence the submit button
  *          ("Tạo đơn hàng") is inside the viewport and the header is on-screen.
+ *   TC-05: change-password form — after the same sequence the submit button
+ *          ("Lưu thay đổi", never submitted) and header are inside the viewport.
  *
  * Runs on chromium and webkit-iphone15 (see playwright.config.ts).
  *
@@ -258,5 +260,24 @@ test.describe('PW-28 RH-166 — window scroll reset after the iOS keyboard close
     // top (inner scroll only) and check it is on-screen in the window.
     await page.evaluate(() => { (document.querySelector('main') as HTMLElement).scrollTop = 0; });
     await expectInViewport(page, page.getByRole('heading', { name: 'Tạo đơn mới' }), 'PageHeader title');
+  });
+
+  test('TC-05: change-password form — submit button and header are on-screen after the keyboard closes', async ({ page }) => {
+    await loginViaUI(page);
+    await page.goto('/settings/change-password');
+
+    // Fill the password field but never submit (no real password change).
+    const pw = page.getByPlaceholder('Nhập mật khẩu mới');
+    await pw.fill('Tam-thoi-12345');
+    await pw.focus();
+
+    await forceWindowOffset(page);
+    expect(await windowOffset(page)).toBe(OFFSET);
+    await closeKeyboard(page);
+    expect(await windowOffset(page)).toBe(0);
+
+    // Geometry before any click / scroll.
+    await expectInViewport(page, page.getByRole('heading', { name: 'Đổi mật khẩu' }), 'PageHeader title');
+    await expectInViewport(page, page.getByRole('button', { name: 'Lưu thay đổi' }), '"Lưu thay đổi" button');
   });
 });
