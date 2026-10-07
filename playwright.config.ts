@@ -11,14 +11,15 @@ export default defineConfig({
   },
   projects: [
     { name: 'chromium', use: { browserName: 'chromium' } },
-    // Scoped to 24-pending-media-preview.spec.ts only (via testMatch) so the
+    // Scoped to 24-pending-media-preview.spec.ts and
+    // 28-keyboard-scroll-reset-rh166.spec.ts only (via testMatch) so the
     // rest of the suite doesn't run twice — this project exists to cover
     // WebKit + a real touch/tap device (iPhone 15) for that spec's mobile
     // tap-target assertions.
     {
       name: 'webkit-iphone15',
       use: { ...devices['iPhone 15'], browserName: 'webkit' },
-      testMatch: /24-pending-media-preview\.spec\.ts/,
+      testMatch: /(24-pending-media-preview|28-keyboard-scroll-reset-rh166)\.spec\.ts/,
     },
   ],
 });
