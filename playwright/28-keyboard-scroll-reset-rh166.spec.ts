@@ -34,6 +34,11 @@
  *          ("Tạo đơn hàng") is inside the viewport and the header is on-screen.
  *   TC-05: change-password form — after the same sequence the submit button
  *          ("Lưu thay đổi", never submitted) and header are inside the viewport.
+ *   TC-06: viewport-only keyboard close (field KEEPS focus): visualViewport
+ *          shrinks then returns to full height -> offset reset to 0, focus
+ *          still in the textarea, <main>.scrollTop preserved, geometry in view.
+ *   TC-07: negative — viewport grows only partially (innerHeight - 50) while a
+ *          field is focused -> no reset.
  *
  * Runs on chromium and webkit-iphone15 (see playwright.config.ts).
  *
@@ -126,6 +131,19 @@ const scrollToCalls = (page: Page) =>
 async function closeKeyboard(page: Page): Promise<void> {
   await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
   await page.waitForTimeout(300); // > 100ms debounce in KeyboardScrollReset
+}
+
+/**
+ * Override the live window.visualViewport.height (the component holds the same
+ * object) and dispatch a resize event, as iOS does when the keyboard opens/closes.
+ */
+async function setViewportHeight(page: Page, height: number | 'full', delta = 0): Promise<void> {
+  await page.evaluate(([h, d]) => {
+    const vv = window.visualViewport!;
+    const value = h === 'full' ? window.innerHeight + (d as number) : (h as number);
+    Object.defineProperty(vv, 'height', { configurable: true, get: () => value });
+    vv.dispatchEvent(new Event('resize'));
+  }, [height, delta] as [number | 'full', number]);
 }
 
 /** Geometry-only check (no actionability auto-scroll): fully inside the window. */
@@ -279,5 +297,64 @@ test.describe('PW-28 RH-166 — window scroll reset after the iOS keyboard close
     // Geometry before any click / scroll.
     await expectInViewport(page, page.getByRole('heading', { name: 'Đổi mật khẩu' }), 'PageHeader title');
     await expectInViewport(page, page.getByRole('button', { name: 'Lưu thay đổi' }), '"Lưu thay đổi" button');
+  });
+
+  test('TC-06: viewport-only keyboard close (field keeps focus) resets the window and keeps inner scroll', async ({ page, request }) => {
+    const { orderId, customerId } = await seedOrder(token, request);
+    await loginViaUI(page);
+    await page.goto(`/orders/${orderId}`);
+
+    await page.locator('select').selectOption({ label: 'Sửa xong' });
+    const notes = page.getByPlaceholder('Thêm ghi chú...');
+    await notes.fill('Đã sửa xong máy');
+    await notes.focus();
+    const innerTop = await page.evaluate(() => {
+      const main = document.querySelector('main') as HTMLElement;
+      main.scrollTop = main.scrollHeight;
+      return main.scrollTop;
+    });
+    expect(innerTop).toBeGreaterThan(0);
+
+    await forceWindowOffset(page);
+    // Keyboard opens: viewport shrinks (~keyboard height).
+    await setViewportHeight(page, await page.evaluate(() => window.innerHeight - 300));
+    await page.waitForTimeout(300);
+    expect(await windowOffset(page)).toBe(OFFSET);
+
+    // Keyboard closes WITHOUT the field blurring: viewport back to full height.
+    await setViewportHeight(page, 'full');
+    await page.waitForTimeout(300);
+
+    expect(await windowOffset(page)).toBe(0);
+    await expect(notes).toBeFocused();
+    expect(await page.evaluate(() => (document.querySelector('main') as HTMLElement).scrollTop)).toBe(innerTop);
+
+    await expectInViewport(page, page.getByRole('heading', { level: 1 }).first(), 'PageHeader title');
+    await expectInViewport(page, page.getByRole('button', { name: /Lưu thay đổi/i }), '"Lưu thay đổi" button');
+
+    await cleanup(token, request, customerId);
+  });
+
+  test('TC-07: partial viewport growth while a field is focused does not reset the window', async ({ page, request }) => {
+    const { orderId, customerId } = await seedOrder(token, request);
+    await loginViaUI(page);
+    await page.goto(`/orders/${orderId}`);
+
+    await page.locator('select').selectOption({ label: 'Sửa xong' });
+    const notes = page.getByPlaceholder('Thêm ghi chú...');
+    await notes.fill('Đã sửa xong máy');
+    await notes.focus();
+
+    await forceWindowOffset(page);
+    await setViewportHeight(page, await page.evaluate(() => window.innerHeight - 300));
+    // Grows, but stays 50px short of full height (e.g. QuickType bar toggling).
+    await setViewportHeight(page, 'full', -50);
+    await page.waitForTimeout(300);
+
+    expect(await windowOffset(page)).toBe(OFFSET);
+    expect(await scrollToCalls(page)).toBe(0);
+    await expect(notes).toBeFocused();
+
+    await cleanup(token, request, customerId);
   });
 });
