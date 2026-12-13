@@ -219,8 +219,11 @@ test.describe('TC-03: RH-104 — Zero quotation terminal order shows "Chưa có"
   test.beforeAll(async ({ request }) => {
     token = await apiLogin(request);
     const runId = uniqueNow();
+    // DA_GIAO now requires quotation > 0 for non-warranty orders, so seed with
+    // a price, deliver, then reset the quotation to 0 (PATCH is still allowed
+    // on terminal orders) to reach the "terminal + zero quotation" state.
     ({ orderId, customerId } = await seedOrder(token, request, {
-      quotation: 0,
+      quotation: 100000,
       phone: `092${runId.slice(-7)}`,
     }));
     // Advance to DA_GIAO
@@ -229,6 +232,11 @@ test.describe('TC-03: RH-104 — Zero quotation terminal order shows "Chưa có"
     await advanceStatus(token, request, orderId, 'DANG_SUA_CHUA');
     await advanceStatus(token, request, orderId, 'SUA_XONG');
     await advanceStatus(token, request, orderId, 'DA_GIAO');
+    const patchRes = await request.patch(`${API_BASE}/orders/${orderId}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      data: { quotation: 0 },
+    });
+    expect(patchRes.ok()).toBeTruthy();
   });
 
   test.afterAll(async ({ request }) => {
