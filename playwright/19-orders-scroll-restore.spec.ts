@@ -389,6 +389,10 @@ test.describe('PW-19 — Orders scroll restore on back-navigation', () => {
     // is `orders-scroll:{queryString}`, where queryString comes from Next's
     // `useSearchParams().toString()` (URLSearchParams — no leading "?", unlike
     // the WHATWG URL.search getter used by an earlier version of this test).
+    // The search term is pushed into the URL after the debounce — wait for it so the
+    // computed key matches the one the app uses (RH-168: reading it early was flaky).
+    await expect(page).toHaveURL(/[?&]search=/, { timeout: 8_000 });
+    await expect(page.getByText(firstOrderCode)).toHaveCount(1, { timeout: 8_000 });
     const urlBefore = page.url();
     const qsBefore = new URL(urlBefore).searchParams.toString(); // e.g. "search=RH-001"
 
@@ -414,5 +418,232 @@ test.describe('PW-19 — Orders scroll restore on back-navigation', () => {
       expect(typeof parsed.pages, 'pages must be a number').toBe('number');
       expect(parsed.pages, 'pages must be at least 1').toBeGreaterThanOrEqual(1);
     }
+  });
+});
+
+// ===========================================================================
+// RH-168 regression cases — intermittent restore failures
+//
+// Seeds 65 orders (4 pages of 20) under a unique search tag so every case works on
+// a filtered list that is deep enough for multi-page scroll restore. Assertions are
+// tolerant (±40 px scrollTop OR the tapped card is inside the <main> viewport).
+// ===========================================================================
+
+const TOL = 40;
+const ORDERS_API = /\/api\/orders\?/;
+
+async function cardCount(page: import('@playwright/test').Page): Promise<number> {
+  return page.locator('[data-testid="order-card"]').count();
+}
+
+/** Scroll <main> to the bottom repeatedly until at least `n` cards are loaded. */
+async function loadAtLeast(page: import('@playwright/test').Page, n: number): Promise<void> {
+  for (let i = 0; i < 20 && (await cardCount(page)) < n; i++) {
+    await page.locator('main').evaluate((el: HTMLElement) => { el.scrollTop = el.scrollHeight; });
+    await page.waitForTimeout(500);
+  }
+  expect(await cardCount(page), `expected >= ${n} cards loaded`).toBeGreaterThanOrEqual(n);
+}
+
+async function openFiltered(page: import('@playwright/test').Page, tag: string): Promise<void> {
+  await loginViaUI(page);
+  await page.goto('/orders');
+  await expect(page.getByRole('heading', { name: 'Đơn hàng' })).toBeVisible({ timeout: 10_000 });
+  const searchInput = page.getByPlaceholder(/Tìm theo tên thiết bị/i);
+  await expect(searchInput).toBeVisible({ timeout: 8_000 });
+  await searchInput.fill(tag);
+  await expect(page.locator('[data-testid="order-card"]').first()).toBeVisible({ timeout: 8_000 });
+  await page.waitForTimeout(600);
+}
+
+/** Native-click the first card well inside the <main> viewport; returns its text + scrollTop. */
+async function tapVisibleCard(page: import('@playwright/test').Page): Promise<{ text: string; scrollTop: number }> {
+  const r = await page.evaluate(() => {
+    const main = document.querySelector('main') as HTMLElement;
+    const mr = main.getBoundingClientRect();
+    const cards = Array.from(document.querySelectorAll('[data-testid="order-card"]')) as HTMLElement[];
+    const card = cards.find((c) => {
+      const b = c.getBoundingClientRect();
+      return b.top > mr.top + 140 && b.bottom < mr.bottom - 20;
+    });
+    if (!card) return null;
+    const scrollTop = main.scrollTop;
+    const text = (card.textContent ?? '').trim();
+    card.click();
+    return { text, scrollTop };
+  });
+  expect(r, 'a card fully inside the viewport to tap').not.toBeNull();
+  expect(r!.scrollTop, 'list must be scrolled before tapping').toBeGreaterThan(300);
+  return r!;
+}
+
+async function cardInViewport(page: import('@playwright/test').Page, text: string): Promise<boolean> {
+  return page.evaluate((t: string) => {
+    const main = document.querySelector('main') as HTMLElement;
+    const mr = main.getBoundingClientRect();
+    return Array.from(document.querySelectorAll('[data-testid="order-card"]')).some((c) => {
+      if (((c as HTMLElement).textContent ?? '').trim() !== t) return false;
+      const b = c.getBoundingClientRect();
+      return b.bottom > mr.top && b.top < mr.bottom;
+    });
+  }, text);
+}
+
+/** Wait (up to timeout) until scrollTop is within TOL of expected OR the tapped card is visible, then assert. */
+async function expectRestored(
+  page: import('@playwright/test').Page,
+  expected: number,
+  tappedText: string,
+  timeout = 8_000,
+): Promise<void> {
+  const deadline = Date.now() + timeout;
+  let ok = false;
+  let st = -1;
+  while (Date.now() < deadline) {
+    st = await getMainScrollTop(page);
+    if (Math.abs(st - expected) <= TOL || (st > 100 && (await cardInViewport(page, tappedText)))) { ok = true; break; }
+    await page.waitForTimeout(150);
+  }
+  expect(ok, `expected scrollTop ~${expected} (±${TOL}) or tapped card visible, got ${st}`).toBe(true);
+  // Must remain stable after the re-assert window (no later jump to top).
+  await page.waitForTimeout(1_800);
+  const after = await getMainScrollTop(page);
+  const stillOk = Math.abs(after - expected) <= TOL || (after > 100 && (await cardInViewport(page, tappedText)));
+  expect(stillOk, `position drifted after restore: scrollTop ${after}, expected ~${expected}`).toBe(true);
+}
+
+async function goToDetailAndBack(page: import('@playwright/test').Page): Promise<void> {
+  await page.waitForURL(/\/orders\/[0-9a-f-]{36}(\?.*)?$/, { timeout: 8_000 });
+  await page.waitForTimeout(500);
+}
+
+test.describe('PW-19 — RH-168 scroll restore regressions', () => {
+  let token: string;
+  let customerIds: string[];
+  let searchTag: string;
+
+  test.beforeAll(async ({ request }) => {
+    test.setTimeout(180_000);
+    token = await apiLogin(request);
+    ({ customerIds, searchTag } = await seedOrders(token, request, 65));
+  });
+
+  test.afterAll(async ({ request }) => {
+    await cleanup(token, request, customerIds);
+  });
+
+  test('TC-04: tap a card while the next page is loading -> position + tapped card restored', async ({ page }) => {
+    await openFiltered(page, searchTag);
+    await loadAtLeast(page, 40);
+
+    // Hold page 3 (offset 40) so a load is in flight when we tap.
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    await page.route(ORDERS_API, async (route) => {
+      const off = Number(new URL(route.request().url()).searchParams.get('offset') ?? '0');
+      if (off >= 40) await gate;
+      await route.continue().catch(() => undefined);
+    });
+
+    // Position inside the loaded list and trigger the page-3 fetch by hitting the bottom, then back up a bit.
+    await page.locator('main').evaluate((el: HTMLElement) => { el.scrollTop = el.scrollHeight; });
+    await page.waitForTimeout(500);
+    await page.locator('main').evaluate((el: HTMLElement) => { el.scrollTop = el.scrollTop - 500; });
+    await page.waitForTimeout(300);
+
+    const tapped = await tapVisibleCard(page); // page 3 still loading
+    await goToDetailAndBack(page);
+    release();
+
+    await page.goBack();
+    await expect(page).toHaveURL(/\/orders(\?.*)?$/);
+    await expectRestored(page, tapped.scrollTop, tapped.text);
+    expect(await cardCount(page)).toBeGreaterThanOrEqual(40);
+  });
+
+  test('TC-05: slow network on back -> restored once data arrives, never left at top', async ({ page }) => {
+    await openFiltered(page, searchTag);
+    await loadAtLeast(page, 40);
+    await page.locator('main').evaluate((el: HTMLElement) => { el.scrollTop = Math.floor(el.scrollHeight / 2); });
+    await page.waitForTimeout(600);
+    const tapped = await tapVisibleCard(page);
+    await goToDetailAndBack(page);
+
+    await page.route(ORDERS_API, async (route) => {
+      await new Promise((r) => setTimeout(r, 1_500));
+      await route.continue();
+    });
+    await page.goBack();
+    await expect(page).toHaveURL(/\/orders(\?.*)?$/);
+    await expectRestored(page, tapped.scrollTop, tapped.text, 12_000);
+  });
+
+  test('TC-06: touch/scroll interaction within ~300ms after Back does not cancel restore', async ({ page }) => {
+    await openFiltered(page, searchTag);
+    await loadAtLeast(page, 40);
+    await page.locator('main').evaluate((el: HTMLElement) => { el.scrollTop = Math.floor(el.scrollHeight / 2); });
+    await page.waitForTimeout(600);
+    const tapped = await tapVisibleCard(page);
+    await goToDetailAndBack(page);
+
+    await page.goBack();
+    await page.waitForTimeout(250);
+    // Synthesize user input on the scroller: touch + wheel + pointer events.
+    await page.locator('main').evaluate((el: HTMLElement) => {
+      const t = new Event('touchstart', { bubbles: true });
+      el.dispatchEvent(t);
+      el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 0 }));
+      el.dispatchEvent(new Event('touchmove', { bubbles: true }));
+      el.dispatchEvent(new Event('touchend', { bubbles: true }));
+    });
+    await page.mouse.move(200, 400);
+    await page.mouse.wheel(0, 0);
+    await expectRestored(page, tapped.scrollTop, tapped.text);
+  });
+
+  test('TC-07: first /api/orders response on back fails (500 once) -> still restored after retry', async ({ page }) => {
+    await openFiltered(page, searchTag);
+    await loadAtLeast(page, 40);
+    await page.locator('main').evaluate((el: HTMLElement) => { el.scrollTop = Math.floor(el.scrollHeight / 2); });
+    await page.waitForTimeout(600);
+    const tapped = await tapVisibleCard(page);
+    await goToDetailAndBack(page);
+
+    let failed = false;
+    await page.route(ORDERS_API, async (route) => {
+      if (!failed) {
+        failed = true;
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          headers: { 'access-control-allow-origin': '*' },
+          body: JSON.stringify({ success: false, error: 'boom' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+    await page.goBack();
+    await expect(page).toHaveURL(/\/orders(\?.*)?$/);
+    await expectRestored(page, tapped.scrollTop, tapped.text, 12_000);
+    expect(failed, 'the injected 500 should have been hit').toBe(true);
+  });
+
+  test('TC-08: fresh visit via bottom-nav Orders link after a card tap starts at top', async ({ page }) => {
+    await openFiltered(page, searchTag);
+    await loadAtLeast(page, 40);
+    await page.locator('main').evaluate((el: HTMLElement) => { el.scrollTop = Math.floor(el.scrollHeight / 2); });
+    await page.waitForTimeout(600);
+    await tapVisibleCard(page);
+    await goToDetailAndBack(page);
+
+    // Leave through the app (not Back): navigate to a bottom-nav tab, then to Orders via the nav link.
+    await page.goto('/');
+    await expect(page.locator('nav a[href="/orders"]').first()).toBeVisible({ timeout: 10_000 });
+    await page.locator('nav a[href="/orders"]').first().click();
+    await expect(page).toHaveURL(/\/orders(\?.*)?$/);
+    await expect(page.locator('[data-testid="order-card"]').first()).toBeVisible({ timeout: 10_000 });
+    await page.waitForTimeout(2_500);
+    expect(await getMainScrollTop(page)).toBeLessThanOrEqual(TOL);
   });
 });
